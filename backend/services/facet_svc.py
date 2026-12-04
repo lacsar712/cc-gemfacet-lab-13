@@ -4,19 +4,74 @@ from __future__ import annotations
 
 from typing import Any
 
-from db import audit, connect, now_iso
+from db import audit, audit_on, connect, now_iso, transaction
+from services.policy import ROLLBACK_REFUSAL, ROLLBACK_SINGLE_TRACK
+
+
+def _locked_facet_rows(conn, stone_nos: list[str]) -> dict[str, dict[str, Any]]:
+    """回退贴改读终态集合出证外：已刻终签或镶托最新已出证的石号。"""
+    if not stone_nos:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    rows = conn.execute(
+        "SELECT stone_no, facet_status, mount_no FROM seal_snapshot"
+        " WHERE stone_no IN (" + ",".join("?" for _ in stone_nos) + ")",
+        tuple(stone_nos),
+    ).fetchall()
+    for r in rows:
+        out[str(r["stone_no"])] = dict(r)
+    missing = [s for s in stone_nos if s not in out]
+    if missing:
+        for r in conn.execute(
+            "SELECT stone_no, status, mount_no FROM mount_issue"
+            " WHERE stone_no IN (" + ",".join("?" for _ in missing) + ")"
+            " ORDER BY id ASC",
+            tuple(missing),
+        ).fetchall():
+            # 同一石号取最新一条（ASC 迭代覆盖为最新）。
+            if r["status"] == "已出证":
+                out[str(r["stone_no"])] = {
+                    "stone_no": str(r["stone_no"]),
+                    "facet_status": None,
+                    "mount_no": r["mount_no"],
+                }
+            elif str(r["stone_no"]) in out and out[str(r["stone_no"])].get("facet_status") is None:
+                # 最新非已出证则撤销旧终签误判
+                out.pop(str(r["stone_no"]), None)
+    return out
+
+
+def _chip(row: dict[str, Any], sealed: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    stone_no = str(row.get("stone_no"))
+    snap = sealed.get(stone_no)
+    item = dict(row)
+    item["rollback_locked"] = bool(snap)
+    if snap:
+        # 终态与琢中不并列：版面只出终态，回退拒因贴芯片。
+        item["rollback_reason"] = ROLLBACK_REFUSAL
+        item["display_status"] = snap.get("facet_status") or row.get("status")
+    else:
+        item["rollback_reason"] = ""
+        item["display_status"] = row.get("status")
+    return item
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM facet_cut ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [dict(r) for r in rows]
+        items = [dict(r) for r in rows]
+        sealed = _locked_facet_rows(conn, [str(i.get("stone_no")) for i in items])
+    return [_chip(i, sealed) for i in items]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
-    return dict(r) if r else None
+        if not r:
+            return None
+        item = dict(r)
+        sealed = _locked_facet_rows(conn, [str(item.get("stone_no"))])
+    return _chip(item, sealed)
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -60,20 +115,57 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
         raise ValueError("状态不能为空")
     from services.policy import transition_note, validate_status
     validate_status("facet_cut", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
+    with transaction() as conn:
+        r = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
+        if not r:
+            raise ValueError("记录不存在")
+        old = dict(r)
+        if status == "精琢中" and _locked_facet_rows(conn, [str(old.get("stone_no"))]):
+            raise ValueError(ROLLBACK_REFUSAL)
         conn.execute(
             "UPDATE facet_cut SET status=?, updated_at=? WHERE id=?",
             (status, now_iso(), item_id),
         )
-        conn.commit()
-    audit("facet_cut", item_id, "status", transition_note("facet_cut", str(old.get("status")), status), actor)
-    item = get_item(item_id)
-    if not item:
-        raise ValueError("记录不存在")
-    return item
+        audit_on(conn, "facet_cut", item_id, "status",
+                 transition_note("facet_cut", str(old.get("status")), status), actor)
+        new_row = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
+    item = dict(new_row)
+    sealed = _locked_facet_rows_from_item(item)
+    return _chip(item, sealed)
+
+
+def _locked_facet_rows_from_item(item: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    with connect() as conn:
+        return _locked_facet_rows(conn, [str(item.get("stone_no"))])
+
+
+def rollback_to_cutting(item_id: int, actor: str) -> dict[str, Any]:
+    """琢台长回拽：精琢齐 → 精琢中。终签石号只拒写口；未终签同窗单轨。
+
+    全程 BEGIN IMMEDIATE 单事务：终签判定、当前态校验、写状态、落审计同事务，
+    两路并发至多一路成功；终签石号两端并发 0 成功、回退审计不落。
+    """
+    with transaction() as conn:
+        r = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
+        if not r:
+            raise ValueError("记录不存在")
+        old = dict(r)
+        stone_no = str(old.get("stone_no"))
+        if _locked_facet_rows(conn, [stone_no]):
+            raise ValueError(ROLLBACK_REFUSAL)
+        if str(old.get("status")) != "精琢齐":
+            # 已被另一路拽回，或本就不在齐态：拒绝叠双份。
+            raise ValueError(ROLLBACK_SINGLE_TRACK)
+        conn.execute(
+            "UPDATE facet_cut SET status=?, updated_at=? WHERE id=?",
+            ("精琢中", now_iso(), item_id),
+        )
+        audit_on(conn, "facet_cut", item_id, "rollback",
+                 f"精琢齐 回拽 精琢中；石号 {stone_no}；同窗单轨", actor)
+        new_row = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
+    item = dict(new_row)
+    sealed = _locked_facet_rows_from_item(item)
+    return _chip(item, sealed)
 
 
 def search_keyword(kw: str) -> list[dict[str, Any]]:

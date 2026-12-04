@@ -9,7 +9,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-DATA_DIR = Path(os.environ.get("GEMFACET_DATA", "/data"))
+def _resolve_data_dir() -> Path:
+    return Path(os.environ.get("GEMFACET_DATA", "/data"))
+
+def db_path() -> Path:
+    """每次调用现读环境：与 GEMFACET_DATA 同步，测试可隔离到 tmp。"""
+    return _resolve_data_dir() / "gemfacet.sqlite3"
+
+# 保持旧名可读（只读展示用）；写口一律走 db_path()。
+DATA_DIR = _resolve_data_dir()
 DB_PATH = DATA_DIR / "gemfacet.sqlite3"
 
 SCHEMA_SQL = """
@@ -103,6 +111,20 @@ CREATE TABLE IF NOT EXISTS cert_seal (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS seal_snapshot (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stone_no TEXT NOT NULL UNIQUE,
+    mount_no TEXT NOT NULL,
+    mount_id INTEGER,
+    mount_style TEXT,
+    facet_no TEXT,
+    facet_id INTEGER,
+    facet_status TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT '已出证',
+    snapshot_json TEXT NOT NULL DEFAULT '{}',
+    locked_at TEXT NOT NULL,
+    locked_by TEXT NOT NULL DEFAULT 'system'
+);
 CREATE TABLE IF NOT EXISTS audit_trail (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entity TEXT NOT NULL,
@@ -123,18 +145,36 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def ensure_db() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    data_dir = _resolve_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path()) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
 
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     ensure_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     try:
         yield conn
+    finally:
+        conn.close()
+
+@contextmanager
+def transaction(timeout: float = 15.0) -> Iterator[sqlite3.Connection]:
+    """单轨写事务：BEGIN IMMEDIATE 串行化同窗并发写，防双写叠份。"""
+    ensure_db()
+    conn = sqlite3.connect(db_path(), timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -145,6 +185,14 @@ def audit(entity: str, entity_id: int | None, action: str, detail: str, actor: s
             (entity, entity_id, action, detail, actor, now_iso()),
         )
         conn.commit()
+
+def audit_on(conn: sqlite3.Connection, entity: str, entity_id: int | None,
+             action: str, detail: str, actor: str) -> None:
+    """在调用方事务内落审计，保证「同事务双写」对账。"""
+    conn.execute(
+        "INSERT INTO audit_trail(entity, entity_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+        (entity, entity_id, action, detail, actor, now_iso()),
+    )
 
 def count_table(table: str) -> int:
     if table not in BUSINESS_TABLES and table != "audit_trail":
@@ -167,7 +215,7 @@ def recent_audit(limit: int = 30) -> list[dict[str, Any]]:
 def health_snapshot() -> dict[str, Any]:
     return {
         "ok": True,
-        "db": str(DB_PATH),
+        "db": str(db_path()),
         "counts": {t: count_table(t) for t in BUSINESS_TABLES},
         "hist": {t: table_status_histogram(t) for t in BUSINESS_TABLES},
         "chain": "stone→plan→rough→facet→clarity→carat→mount→cert",

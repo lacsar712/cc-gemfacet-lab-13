@@ -165,6 +165,9 @@ class ApiRoot:
         if path == "gem/self" and method == "GET":
             _user()
             return _json(gem_gate.self_check())
+        if len(segments) >= 3 and segments[0] == "stone" and segments[2] == "rollback-lock" and method == "GET":
+            _user()
+            return _json(gem_gate.facet_rollback_lock(segments[1]))
         if len(segments) >= 3 and segments[0] == "stone" and segments[2] == "cross" and method == "GET":
             stone_no = segments[1]
             _user()
@@ -203,6 +206,13 @@ def _resource(name: str, tail: list[str]) -> bytes:
         u = _writer()
         try:
             item = svc.update_status(int(tail[0]), str(_body().get("status") or ""), u["username"])
+        except ValueError as exc:
+            return _json({"detail": str(exc)}, 400)
+        return _json({"ok": True, "item": item})
+    if len(tail) == 2 and tail[1] == "rollback" and method == "POST" and name == "facets":
+        u = _writer()
+        try:
+            item = svc.rollback_to_cutting(int(tail[0]), u["username"])
         except ValueError as exc:
             return _json({"detail": str(exc)}, 400)
         return _json({"ok": True, "item": item})

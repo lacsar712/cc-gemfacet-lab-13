@@ -91,10 +91,28 @@ window.GF = {
     const head = ks.map((k) => `<th>${this.esc(this.LABELS[k]||k)}</th>`).join("");
     const body = items.map((row) => `<tr>${ks.map((k) => {
       const v = row[k];
-      if (k === "status" || k === "rank") return `<td><span class="${this.STATUS_CLASS[v]||""}">${this.esc(v)}</span></td>`;
+      if (k === "status" || k === "rank") {
+        const label = (k === "status" && row.display_status) ? row.display_status : v;
+        return `<td><span class="${this.STATUS_CLASS[label]||""}">${this.esc(label)}</span></td>`;
+      }
       return `<td>${this.esc(v)}</td>`;
     }).join("")}</tr>`).join("");
     host.innerHTML = `<table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  },
+  renderChips(host, items) {
+    if (!host) return;
+    if (!items?.length) { host.innerHTML = "<p class='muted'>暂无数据</p>"; return; }
+    host.innerHTML = "<ul class='chip-list'>" + items.map((row) => {
+      const locked = row.rollback_locked;
+      const st = row.display_status || row.status;
+      const cls = locked ? "st-bad" : (this.STATUS_CLASS[st] || "");
+      const reason = locked ? `<span class="chip-reason st-bad">${this.esc(row.rollback_reason)}</span>` : "";
+      return `<li class="chip"><strong>${this.esc(row.facet_no)}</strong> · ${this.esc(row.stone_no)} · ` +
+        `<span class="${cls}">${this.esc(st)}</span>${reason}</li>`;
+    }).join("") + "</ul>";
+  },
+  async rollbackFacet(itemId) {
+    return this.api("POST", `/api/facets/${itemId}/rollback`, {});
   },
   async loadTriageHint(hostId) {
     const host = document.getElementById(hostId);
@@ -126,6 +144,16 @@ window.GF = {
         } catch (ex) { this.flash(String(ex.message || ex), true); }
       };
       document.getElementById("btn-refresh")?.addEventListener("click", refresh);
+      document.getElementById("btn-rollback")?.addEventListener("click", async () => {
+        const raw = document.getElementById("rollback-id")?.value?.trim();
+        if (!raw) { this.flash("请填写要回拽的精琢记录 ID", true); return; }
+        try {
+          const res = await this.rollbackFacet(Number(raw));
+          this.flash(`已回拽：${res.item?.facet_no || raw} → ${res.item?.display_status || res.item?.status}`, false);
+          await refresh();
+          if (typeof cfg.afterRefresh === "function") await cfg.afterRefresh();
+        } catch (ex) { this.flash(String(ex.message || ex), true); }
+      });
       document.getElementById("btn-cross")?.addEventListener("click", async () => {
         const stone = document.getElementById("cross-stone")?.value?.trim();
         if (!stone) { this.flash("请填写原石号", true); return; }

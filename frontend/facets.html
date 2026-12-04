@@ -18,6 +18,7 @@
     <section class="card">
       <div class="card-head"><h2>在台数据</h2><button type="button" id="btn-refresh">刷新</button></div>
       <div id="data-table"></div>
+      <div id="facet-chips" class="muted">回退芯片加载中…</div>
     </section>
     <section class="card">
       <h2>本工序写入</h2>
@@ -29,6 +30,14 @@
         <label>备注<input name="note" type="text" /></label>
         <button type="submit" data-write-only>提交写入</button>
       </form>
+    </section>
+    <section class="card">
+      <h2>琢台长回拽</h2>
+      <div class="row">
+        <label>精琢记录 ID<input id="rollback-id" type="number" placeholder="例如 3" /></label>
+        <button type="button" id="btn-rollback" data-write-only>回拽到精琢中</button>
+      </div>
+      <p class="muted">已出证终签石号只拒回拽写口；未终签同窗单轨。</p>
     </section>
     <section class="card">
       <h2>工序汇总</h2>

@@ -3,11 +3,61 @@
 from __future__ import annotations
 from typing import Any
 from db import connect
+from services.policy import ROLLBACK_REFUSAL
+
+SEALED_STATUS = "已出证"
+
 
 def _one(sql: str, args: tuple[Any, ...]) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute(sql, args).fetchone()
     return dict(r) if r else None
+
+
+def seal_snapshot(stone_no: str) -> dict[str, Any] | None:
+    return _one(
+        "SELECT * FROM seal_snapshot WHERE stone_no=? ORDER BY id DESC LIMIT 1",
+        (stone_no,),
+    )
+
+
+def final_sealed(stone_no: str) -> bool:
+    """终态集合：已刻终签快照，或最新镶托已出证。"""
+    if seal_snapshot(stone_no):
+        return True
+    m = latest_mount(stone_no)
+    return bool(m and m.get("status") == SEALED_STATUS)
+
+
+def _terminal_snapshot(stone_no: str) -> dict[str, Any] | None:
+    """读终态快照；已出证但尚未刻者旁路补读一次（不写业务流水）。"""
+    snap = seal_snapshot(stone_no)
+    if snap:
+        return snap
+    m = latest_mount(stone_no)
+    if not m or m.get("status") != SEALED_STATUS:
+        return None
+    from services import mount_svc
+    return mount_svc.seal_snapshot_of(stone_no)
+
+
+def facet_rollback_lock(stone_no: str) -> dict[str, Any]:
+    """回拽齐套灯：终签石号恒锁定红，未终签为可回琢绿。"""
+    snap = _terminal_snapshot(stone_no)
+    if snap or final_sealed(stone_no):
+        return {"stone_no": stone_no, "locked": True, "lamp": "red",
+                "reason": ROLLBACK_REFUSAL, "terminal": snap}
+    return {"stone_no": stone_no, "locked": False, "lamp": "green",
+            "reason": "", "terminal": None}
+
+
+def facet_effective_status(stone_no: str) -> str | None:
+    """终态集合读法：已出证读快照刻下的终态，不看被拽后的流水。"""
+    snap = _terminal_snapshot(stone_no)
+    if snap and snap.get("facet_status"):
+        return str(snap["facet_status"])
+    f = latest_facet(stone_no)
+    return str(f.get("status")) if f else None
 
 def latest_stone(stone_no: str):
     return _one("SELECT * FROM stone_intake WHERE stone_no=? ORDER BY id DESC LIMIT 1", (stone_no,))
@@ -46,8 +96,9 @@ def rough_done(stone_no: str) -> bool:
     return bool(r and r.get("status") == "粗磨完工")
 
 def facet_aligned(stone_no: str) -> bool:
+    st = facet_effective_status(stone_no)
     f = latest_facet(stone_no)
-    return bool(f and f.get("status") == "精琢齐" and int(f.get("face_count") or 0) >= 52)
+    return bool(f and st == "精琢齐" and int(f.get("face_count") or 0) >= 52)
 
 def clarity_pass(stone_no: str) -> bool:
     c = latest_clarity(stone_no)
@@ -83,11 +134,12 @@ def explain_blockers(stone_no: str) -> list[str]:
     elif r.get("status") != "粗磨完工":
         reasons.append(f"粗磨状态异常：{r.get('status')}")
     f = latest_facet(stone_no)
+    f_st = facet_effective_status(stone_no)
     if not f:
         reasons.append("尚无精琢记录")
-    elif f.get("status") == "精琢中":
+    elif f_st == "精琢中":
         reasons.append("精琢仍未齐")
-    elif f.get("status") != "精琢齐":
+    elif f_st != "精琢齐":
         reasons.append("精琢未齐")
     c = latest_clarity(stone_no)
     if not c:
@@ -115,21 +167,26 @@ def can_seal_cert(stone_no: str) -> dict[str, Any]:
     return {"ok": not blockers, "blockers": blockers, "stone_no": stone_no}
 
 def snapshot(stone_no: str) -> dict[str, Any]:
+    lock = facet_rollback_lock(stone_no)
     return {
         "stone_no": stone_no,
         "stone": latest_stone(stone_no),
         "plan": latest_plan(stone_no),
         "rough": latest_rough(stone_no),
         "facet": latest_facet(stone_no),
+        "facet_effective_status": facet_effective_status(stone_no),
         "clarity": latest_clarity(stone_no),
         "carat": latest_carat(stone_no),
         "mount": latest_mount(stone_no),
         "cert": latest_cert(stone_no),
+        "seal_snapshot": _terminal_snapshot(stone_no),
+        "facet_rollback_lock": lock,
         "flags": {
             "stone_ok": stone_ready(stone_no),
             "plan_ok": plan_fixed(stone_no),
             "rough_ok": rough_done(stone_no),
             "facet_ok": facet_aligned(stone_no),
+            "facet_locked": lock["locked"],
             "clarity_ok": clarity_pass(stone_no),
             "carat_ok": carat_done(stone_no),
             "mount_ok": mount_issued(stone_no),

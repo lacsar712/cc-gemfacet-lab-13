@@ -15,6 +15,10 @@ ALLOWED_STATUS = {
 }
 RANKS = {"待定", "FL", "VVS", "VS", "SI", "退琢档"}
 
+# 已出证终签石号：精琢面只许读终态，禁把流水拽回「精琢中」。
+ROLLBACK_REFUSAL = "已出证终签禁回退精琢中"
+ROLLBACK_SINGLE_TRACK = "同窗回退单轨：须自精琢齐起且仅一路生效"
+
 PAGE_HINTS = {
     "stones": "待点收原石不得立切向规划。",
     "plans": "试切可改；正式切向后才开粗磨。",
